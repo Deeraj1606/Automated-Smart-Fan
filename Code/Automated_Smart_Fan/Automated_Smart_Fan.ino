@@ -1,199 +1,284 @@
-// arduino cloud
+// Arduino Cloud
 #include "thingProperties.h"
-// Motor pin
-#define PIN_IN1  5
+
+// Motor pins
+#define PIN_IN1 5
 #define PIN_IN2 4
-#define PIN_ENA  19
-//DHT SENSOR
+#define PIN_ENA 19
+
+// DHT Sensor
 #include "DHT.h"
 #define DHT11Pin 15
 #define DHTType DHT11
-//OLED
+
+// OLED
 #include <Wire.h>
 #include <Adafruit_GFX.h>
 #include <Adafruit_SSD1306.h>
-//DHT11 setup
-DHT HT(DHT11Pin,DHTType);
-float humi;
-float tempC;
-float tempF;
 
-//OLED define
+// Display settings
 #define SCREEN_WIDTH 128
 #define SCREEN_HEIGHT 64
-// Declaration for an SSD1306 display connected to I2C (SDA, SCL pins)
+
+// Fan operating profile
+const float FAN_LEVEL_1_TEMP = 28.0F;
+const float FAN_LEVEL_2_TEMP = 32.0F;
+const float FAN_LEVEL_3_TEMP = 36.0F;
+const float FAN_REVERSE_TEMP = 40.0F;
+const float FAN_MAX_TEMP = 45.0F;
+const float FAN_HYSTERESIS = 0.5F;
+const float HUMIDITY_BOOST_THRESHOLD = 75.0F;
+const int HUMIDITY_BOOST_PWM = 25;
+
+// Task intervals (non-blocking loop)
+const unsigned long SENSOR_INTERVAL_MS = 2000;
+const unsigned long DISPLAY_INTERVAL_MS = 500;
+const unsigned long CLOUD_SYNC_INTERVAL_MS = 3000;
+
+// Running average window
+const uint8_t TEMP_FILTER_SAMPLES = 4;
+
+DHT HT(DHT11Pin, DHTType);
 Adafruit_SSD1306 display(SCREEN_WIDTH, SCREEN_HEIGHT, &Wire, -1);
+
+float humi = 0.0F;
+float tempC = 0.0F;
+float tempF = 0.0F;
+
+float tempSamples[TEMP_FILTER_SAMPLES] = {0};
+uint8_t tempSampleIndex = 0;
+uint8_t tempSamplesFilled = 0;
+
+unsigned long lastSensorReadMs = 0;
+unsigned long lastDisplayUpdateMs = 0;
+unsigned long lastCloudSyncMs = 0;
+
+int currentPWM = 0;
+bool isReverse = false;
+bool sensorHealthy = false;
+
+float toFahrenheit(float celsius) {
+  return (celsius * 1.8F) + 32.0F;
+}
+
+float getSmoothedTemp(float latestTemp) {
+  tempSamples[tempSampleIndex] = latestTemp;
+  tempSampleIndex = (tempSampleIndex + 1) % TEMP_FILTER_SAMPLES;
+  if (tempSamplesFilled < TEMP_FILTER_SAMPLES) {
+    tempSamplesFilled++;
+  }
+
+  float sum = 0.0F;
+  for (uint8_t i = 0; i < tempSamplesFilled; i++) {
+    sum += tempSamples[i];
+  }
+  return sum / tempSamplesFilled;
+}
+
+void setFan(int pwm, bool reverseDirection) {
+  currentPWM = constrain(pwm, 0, 255);
+  isReverse = reverseDirection;
+
+  if (currentPWM == 0) {
+    digitalWrite(PIN_IN1, LOW);
+    digitalWrite(PIN_IN2, LOW);
+    analogWrite(PIN_ENA, 0);
+    return;
+  }
+
+  digitalWrite(PIN_IN1, reverseDirection ? LOW : HIGH);
+  digitalWrite(PIN_IN2, reverseDirection ? HIGH : LOW);
+  analogWrite(PIN_ENA, currentPWM);
+}
+
+int calculateFanPWM(float ambientTemp, float humidity) {
+  int basePWM = 0;
+
+  if (ambientTemp >= FAN_MAX_TEMP) {
+    basePWM = 255;
+  } else if (ambientTemp >= FAN_REVERSE_TEMP) {
+    basePWM = 192;
+  } else if (ambientTemp >= FAN_LEVEL_3_TEMP) {
+    basePWM = 255;
+  } else if (ambientTemp >= FAN_LEVEL_2_TEMP) {
+    basePWM = 170;
+  } else if (ambientTemp >= FAN_LEVEL_1_TEMP) {
+    basePWM = 85;
+  }
+
+  // Feature: humidity-aware boost for better comfort
+  if (humidity >= HUMIDITY_BOOST_THRESHOLD && basePWM > 0) {
+    basePWM += HUMIDITY_BOOST_PWM;
+  }
+
+  return constrain(basePWM, 0, 255);
+}
+
+void updateFanControl() {
+  if (!sensorHealthy) {
+    setFan(0, false); // safety stop on invalid sensor data
+    return;
+  }
+
+  const bool reverseMode = tempC >= FAN_REVERSE_TEMP;
+  const int targetPWM = calculateFanPWM(tempC, humi);
+
+  // Feature: hysteresis to reduce fan speed oscillation/noise
+  if (abs(targetPWM - currentPWM) <= 10 && tempC > (FAN_LEVEL_1_TEMP - FAN_HYSTERESIS)) {
+    return;
+  }
+
+  setFan(targetPWM, reverseMode);
+}
+
+void drawStatusLine() {
+  display.setTextSize(1);
+  display.setTextColor(WHITE);
+  display.setCursor(0, 55);
+
+  if (!sensorHealthy) {
+    display.print("Sensor Error");
+    return;
+  }
+
+  display.print("Fan:");
+  display.print((currentPWM * 100) / 255);
+  display.print("% ");
+  display.print(isReverse ? "REV" : "FWD");
+}
+
+void oledDisplayHeader() {
+  display.setTextSize(1);
+  display.setTextColor(WHITE);
+  display.setCursor(0, 0);
+  display.print("Humidity");
+  display.setCursor(62, 0);
+  display.print("Temperature");
+}
+
+void oledDisplay(int size, int x, int y, float value, String unit) {
+  int charLen = 12;
+  int xo = x + charLen * 3.2;
+  int xunit = x + charLen * 3.6;
+  int xval = x;
+
+  display.setTextSize(size);
+  display.setTextColor(WHITE);
+
+  if (unit == "%") {
+    display.setCursor(x, y);
+    display.print(value, 0);
+    display.print(unit);
+  } else {
+    if (value <= 99) {
+      xval = x + charLen;
+    }
+    display.setCursor(xval, y);
+    display.print(value, 0);
+    display.drawCircle(xo, y + 2, 2, WHITE);
+    display.setCursor(xunit, y);
+    display.print(unit);
+  }
+}
+
+void refreshDisplay() {
+  display.clearDisplay();
+  oledDisplayHeader();
+
+  if (sensorHealthy) {
+    oledDisplay(3, 5, 22, humi, "%");
+    oledDisplay(2, 70, 18, tempC, "C");
+    oledDisplay(2, 70, 37, tempF, "F");
+  }
+
+  drawStatusLine();
+  display.display();
+}
+
+void readSensors() {
+  float rawHumidity = HT.readHumidity();
+  float rawTempC = HT.readTemperature();
+
+  if (isnan(rawHumidity) || isnan(rawTempC)) {
+    sensorHealthy = false;
+    Serial.println("DHT read failed, fan stopped for safety.");
+    return;
+  }
+
+  sensorHealthy = true;
+  humi = rawHumidity;
+  tempC = getSmoothedTemp(rawTempC);
+  tempF = toFahrenheit(tempC);
+
+  Serial.print("Humidity: ");
+  Serial.print(humi, 0);
+  Serial.print("% | Temperature: ");
+  Serial.print(tempC, 1);
+  Serial.print(" C / ");
+  Serial.print(tempF, 1);
+  Serial.println(" F");
+}
+
+void syncCloudVariables() {
+  // Keep dashboard variables fresh when available.
+  // These variables are expected from thingProperties.h in Arduino IoT projects.
+  TempC = tempC;
+  Humi = humi;
+}
+
 void setup() {
-  // put your setup code here, to run once:
-    Serial.begin(115200);
-  // pin setup
+  Serial.begin(115200);
+
   pinMode(PIN_IN1, OUTPUT);
   pinMode(PIN_IN2, OUTPUT);
   pinMode(PIN_ENA, OUTPUT);
-  // pin setup
+  setFan(0, false);
+
   HT.begin();
-  if(!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) // Address 0x3C for 128x64
-  { 
+
+  if (!display.begin(SSD1306_SWITCHCAPVCC, 0x3C)) {
     Serial.println(F("SSD1306 allocation failed"));
-    for(;;);
+    for (;;) {
+      // Halt if display allocation fails.
+    }
   }
-  delay(1000); 
+
   display.clearDisplay();
-  // Defined in thingProperties.h
+  display.display();
+
   initProperties();
-  // Connect to Arduino IoT Cloud
   ArduinoCloud.begin(ArduinoIoTPreferredConnection);
-  /*
-     The following function allows you to obtain more information
-     related to the state of network and IoT Cloud connection and errors
-     the higher number the more granular information you’ll get.
-     The default is 0 (only errors).
-     Maximum is 4
-  */
   setDebugMessageLevel(2);
   ArduinoCloud.printDebugInfo();
 }
 
-// void loop start
-
 void loop() {
-  // put your main code here, to run repeatedly:
-    ArduinoCloud.update();
-  // Your code here
-  onHumidityChange();
-  delay(1000);
+  const unsigned long now = millis();
+  ArduinoCloud.update();
 
-  delay(1000);
- humi  = HT.readHumidity();
- tempC = HT.readTemperature();
- tempF = HT.readTemperature(true);
-
- Serial.print("Humidity:");
- Serial.print(humi,0);
- Serial.print("%");
- Serial.print(" Temperature:");
- Serial.print(tempC,1);
- Serial.print("C ~ ");
- Serial.print(tempF,1);
- Serial.println("F");
-
- display.clearDisplay();
- oledDisplayHeader();
- 
-
- oledDisplay(3,5,28,humi,"%");
- oledDisplay(2,70,16,tempC,"C");
- oledDisplay(2,70,44,tempF,"F");
- 
- display.display(); 
-
- // display in void loop part ends
-
- // motor starts
- if (tempC > 28 && tempC < 32) {
-  digitalWrite(PIN_IN1, HIGH); // control the motor's direction in clockwise
-  digitalWrite(PIN_IN2, LOW);  // control the motor's direction in clockwise
-
-    analogWrite(PIN_ENA, 85); // speed up
-    delay(10);
- }
- else if (tempC > 32 && tempC < 36) {
-  digitalWrite(PIN_IN1, HIGH); // control the motor's direction in clockwise
-  digitalWrite(PIN_IN2, LOW);  // control the motor's direction in clockwise
-
-    analogWrite(PIN_ENA, 170); // speed up
-    delay(10);
-}
-   else if (tempC > 36 && tempC < 40) {
-  digitalWrite(PIN_IN1, HIGH); // control the motor's direction in clockwise
-  digitalWrite(PIN_IN2, LOW);  // control the motor's direction in clockwise
-
-    analogWrite(PIN_ENA, 255); // speed up
-    delay(10);
-}
- else if (tempC > 40 && tempC < 45) {
-  digitalWrite(PIN_IN1, LOW); // control the motor's direction in clockwise
-  digitalWrite(PIN_IN2, HIGH);  // control the motor's direction in clockwise
-
-    analogWrite(PIN_ENA, 192); // speed up
-    delay(10);
-}
- else if (tempC > 45) {
-  digitalWrite(PIN_IN1, LOW); // control the motor's direction in clockwise
-  digitalWrite(PIN_IN2, HIGH);  // control the motor's direction in clockwise
-
-    analogWrite(PIN_ENA, 255); // speed up
-    delay(10);
-}
- else {
-  digitalWrite(PIN_IN1, LOW); // control the motor's direction in clockwise
-  digitalWrite(PIN_IN2, LOW);  // control the motor's direction in clockwise
- }
-
-}
-// void loop end
-// void oled display header start
-
-void oledDisplayHeader() {
-
- display.setTextSize(1);
- display.setTextColor(WHITE);  //WHITE
- display.setCursor(0, 0);
- display.print("Humidity");
- display.setCursor(60, 0);
- display.print("Temperature");
-}
-
-
-// void oled display header end
-void onHumidityChange()  {
-  humi = dht.readHumidity();
-  // Read temperature as Celsius (the default)
-  tempC = dht.readTemperature();
-  // Check if any reads failed and exit early (to try again).
-
+  if (now - lastSensorReadMs >= SENSOR_INTERVAL_MS) {
+    lastSensorReadMs = now;
+    readSensors();
+    updateFanControl();
   }
-// void oled display start
 
-void oledDisplay(int size, int x,int y, float value, String unit)
-{
- int charLen=12;
- int xo=x+charLen*3.2;
- int xunit=x+charLen*3.6;
- int xval = x; 
- display.setTextSize(size);
- display.setTextColor(WHITE);
- 
- if (unit=="%")
- {
-   display.setCursor(x, y);
-   display.print(value,0);
-   display.print(unit);
- } else 
- {
-   if (value>99)
-   {
-    xval=x;
-   } else 
-   {
-    xval=x+charLen;
-   }
-   display.setCursor(xval, y);
-   display.print(value,0);
-   display.drawCircle(xo, y+2, 2, WHITE);  // print degree symbols (  )
-   display.setCursor(xunit, y);
-   display.print(unit);
- }
+  if (now - lastCloudSyncMs >= CLOUD_SYNC_INTERVAL_MS) {
+    lastCloudSyncMs = now;
+    if (sensorHealthy) {
+      syncCloudVariables();
+    }
+  }
 
+  if (now - lastDisplayUpdateMs >= DISPLAY_INTERVAL_MS) {
+    lastDisplayUpdateMs = now;
+    refreshDisplay();
+  }
 }
-// void oled display end
-void onTempCChange()  {
-  // Add your code here to act upon TempC change
+
+void onTempCChange() {
+  // Cloud callback placeholder.
 }
-/*
-  Since Humi is READ_WRITE variable, onHumiChange() is
-  executed every time a new value is received from IoT Cloud.
-*/
-void onHumiChange()  {
-  // Add your code here to act upon Humi change
+
+void onHumiChange() {
+  // Cloud callback placeholder.
 }
